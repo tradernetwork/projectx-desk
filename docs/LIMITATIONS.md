@@ -167,3 +167,4 @@ are not modelled, and while it is quiet a dropped feed stays down (the feed dots
 - **The opening range is a fixed 08:30 CT, 15 minute reference** for every contract, and is drawn only where bars tile it exactly (1m, 3m, 5m, 15m).
 - **GEX levels hold the conversion basis from the moment their payload arrived.** Between payloads they stay put while the futures price moves, so they can sit a few points off the futures-implied level until the next update (up to `PX_GEX_MAX_AGE_S`).
 - **Stale input risk in the trend strip:** the board is cached for 10 seconds on top of a 15 second indicator cache and has no per-input age shown.
+- **Weekend quiet does not model exchange holidays:** `tradeday.market_quiet()` only knows the Fri 16:05 to Sun 16:55 CT window, so a holiday closure is treated as an open market.

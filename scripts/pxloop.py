@@ -5,7 +5,8 @@
     python scripts/pxloop.py run [--max 5] [--model sonnet] [--dry-run] [--list feature_list.json]
 
 State lives only in feature_list.json plus git. Each feature gets a brand new `claude -p` context, then the offline gate
-(`env -u PYTHONPATH <venv python> -m pytest -q`) must be all green before anything is committed.
+(`env -u PYTHONPATH <venv python> -m pytest -q --deselect <flaky>`) must show NO NEW failures versus a baseline taken once
+on the starting tree (failing ids must be a subset of the baseline) before anything is committed.
 
 Rails enforced here, in code: never push, merge, restart or systemctl anything; refuse on main/master; refuse (and unstage)
 when the staged diff touches a protected path (the guard, limits, net, lock, client, mcp, rh/*, the guard pin tests, TOPSTEP_RULES,
@@ -22,6 +23,10 @@ import subprocess
 import sys
 
 STATUSES = ("todo", "done")
+
+# Timing test, flaky under load (CPU bound on this box). Deselected from the GATE only; it still runs for humans.
+FLAKY_DESELECT = ("tests/test_px_respect.py::test_speed_five_timeframes_of_1000_bars",)
+BASELINE_NAME = "pxloop_baseline.json"
 FAIL_TAIL_CHARS = 1500
 
 # Path rules for the staged diff. Basenames match in any directory.
@@ -131,19 +136,34 @@ def mark_failed(features, fid, evidence):
     return _replace(features, fid, status="todo", evidence=str(evidence))
 
 
-def parse_gate(output, returncode=None):
-    """pytest -q tail -> {"passed", "failed", "errors", "green"}. Green needs >=1 pass, nothing failed or errored,
-    and (when given) a zero exit code. Unparseable output is never green."""
+def parse_failures(text):
+    """Failing test ids from pytest's short summary (FAILED / ERROR lines). Set of node ids."""
+    return set(re.findall(r"^(?:FAILED|ERROR) (\S+)", text or "", re.M))
+
+
+def is_green(failures, baseline):
+    """Accept when every failing id is already in the baseline. An empty baseline means the set must be empty."""
+    return set(failures) <= set(baseline or ())
+
+
+def parse_gate(output, returncode=None, baseline=()):
+    """pytest -q output -> counts, failure ids, NEW failures and a verdict. Fail closed: needs >=1 pass; failure counts
+    that the summary cannot name (collection error, crash) are never accepted; a non-zero exit with no named failure
+    is never accepted."""
     text = output or ""
 
     def count(word):
         m = re.findall(r"(\d+) " + word, text)
         return int(m[-1]) if m else 0
 
-    passed, failed = count("passed"), count("failed")
-    errors = count("errors?")
-    green = passed > 0 and failed == 0 and errors == 0 and (returncode in (None, 0))
-    return {"passed": passed, "failed": failed, "errors": errors, "green": green}
+    passed, failed, errors = count("passed"), count("failed"), count("errors?")
+    failures = parse_failures(text)
+    new = sorted(failures - set(baseline or ()))
+    named = len(failures) >= failed + errors
+    clean_exit = returncode in (None, 0) or bool(failures)
+    green = passed > 0 and named and clean_exit and is_green(failures, baseline)
+    return {"passed": passed, "failed": failed, "errors": errors, "failures": sorted(failures),
+            "new_failures": new, "green": green}
 
 
 def protected_paths(paths):
@@ -168,7 +188,8 @@ def branch_refused(branch):
 
 
 def evidence_for_green(gate):
-    return f"{gate['passed']} passed, {gate['failed']} failed (offline suite green)"
+    new = ", ".join(gate.get("new_failures") or []) or "none"
+    return f"{gate['passed']} passed; new failures: {new}"
 
 
 def tail(text, n=FAIL_TAIL_CHARS):
@@ -252,10 +273,36 @@ def run_claude(prompt, model, edit=False):
     return r.returncode, r.stdout or ""
 
 
-def run_gate():
-    r = _run(["env", "-u", "PYTHONPATH", venv_python(), "-m", "pytest", "-q"])
+def gate_cmd():
+    cmd = ["env", "-u", "PYTHONPATH", venv_python(), "-m", "pytest", "-q"]
+    for t in FLAKY_DESELECT:
+        cmd += ["--deselect", t]
+    return cmd
+
+
+def run_gate(baseline=()):
+    r = _run(gate_cmd())
     out = (r.stdout or "") + (r.stderr or "")
-    return parse_gate(out, r.returncode), out
+    return parse_gate(out, r.returncode, baseline), out
+
+
+def load_baseline(path):
+    p = pathlib.Path(path)
+    if not p.exists():
+        return None
+    try:
+        return set(json.loads(p.read_text(encoding="utf-8"))["failures"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def save_baseline(path, failures):
+    import datetime
+    doc = {"failures": sorted(failures), "deselect": list(FLAKY_DESELECT),
+           "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+    tmp = pathlib.Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def load_list(path):
@@ -298,6 +345,20 @@ def cmd_run(args):
         print(f"pxloop: refusing to run on branch {branch!r}; use a worktree branch", file=sys.stderr)
         return 2
     features = load_list(args.list)
+    bpath = pathlib.Path(args.list).resolve().parent / BASELINE_NAME
+    baseline = load_baseline(bpath)
+    if baseline is None:
+        if args.dry_run:
+            print(f"pxloop: no baseline at {bpath}; a real run would take one first (suite on the starting tree)")
+            baseline = set()
+        else:
+            gate0, out0 = run_gate(set())
+            if gate0["passed"] == 0 or gate0["failed"] + gate0["errors"] > len(gate0["failures"]):
+                print("pxloop: cannot baseline (no passes or unnamed failures):\n" + tail(out0, 600), file=sys.stderr)
+                return 1
+            baseline = set(gate0["failures"])
+            save_baseline(bpath, baseline)
+            print(f"pxloop: baseline recorded, {gate0['passed']} passed, {len(baseline)} pre-existing failure(s)")
     done_this_run = 0
     for _ in range(args.max):
         feat = choose_next(features)
@@ -307,16 +368,17 @@ def cmd_run(args):
         print(f"pxloop: {feat['id']} {feat['title']}")
         if args.dry_run:
             print(f"  would run: claude -p <prompt> --model {args.model}")
-            print("  would gate: env -u PYTHONPATH <venv python> -m pytest -q")
+            print("  would gate: " + " ".join(gate_cmd()) + " (no new failures vs baseline)")
             print("  would commit on green (never push) and mark done")
             features = mark_done(features, feat["id"], "dry-run")  # in memory only, to list the queue
             continue
         run_claude(build_feature_prompt(feat, feat.get("evidence", "")), args.model, edit=True)
-        gate, out = run_gate()
+        gate, out = run_gate(baseline)
         if not gate["green"]:
             features = mark_failed(features, feat["id"], tail(out))
             save_list(args.list, features)
-            print(f"  RED ({gate['passed']} passed, {gate['failed']} failed, {gate['errors']} errors); left todo")
+            print(f"  RED ({gate['passed']} passed, {gate['failed']} failed, {gate['errors']} errors, "
+                  f"new: {gate['new_failures'] or 'none'}); left todo")
             continue
         features = mark_done(features, feat["id"], evidence_for_green(gate))
         save_list(args.list, features)

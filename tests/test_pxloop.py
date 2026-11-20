@@ -64,7 +64,7 @@ def test_mark_failed_stays_todo_with_tail():
 
 def test_gate_green():
     g = px.parse_gate("....\n1670 passed, 3 skipped in 120.5s\n", 0)
-    assert g == {"passed": 1670, "failed": 0, "errors": 0, "green": True}
+    assert (g["passed"], g["failed"], g["errors"], g["green"], g["new_failures"]) == (1670, 0, 0, True, [])
 
 
 def test_gate_red_and_unparseable():
@@ -100,3 +100,44 @@ def test_prompts_carry_rails_and_feature():
     p = px.build_feature_prompt(feats()[1], "boom")
     assert "Two" in p and "y works" in p and "git push" in p and "boom" in p
     assert "parsed" in px.build_init_prompt("spec", "notes", 5, "bad json")
+
+
+FLAKE = "tests/test_px_respect.py::test_speed_five_timeframes_of_1000_bars"
+SUMMARY_FLAKE = f"=== short test summary info ===\nFAILED {FLAKE} - assert 3.1 < 2.0\n1 failed, 1707 passed, 3 skipped in 150s\n"
+
+
+def test_parse_failures():
+    assert px.parse_failures(SUMMARY_FLAKE) == {FLAKE}
+    assert px.parse_failures("ERROR tests/a.py - boom\nFAILED tests/b.py::t[x-1] - no\n") == {"tests/a.py", "tests/b.py::t[x-1]"}
+    assert px.parse_failures("1670 passed") == set()
+
+
+def test_is_green_subset_rule():
+    assert px.is_green(set(), set())
+    assert px.is_green({FLAKE}, {FLAKE})
+    assert px.is_green(set(), {FLAKE})
+    assert not px.is_green({FLAKE}, set())  # empty baseline: must be empty
+    assert not px.is_green({FLAKE, "tests/new.py::t"}, {FLAKE})
+
+
+def test_gate_accepts_baseline_flake_and_rejects_new():
+    g = px.parse_gate(SUMMARY_FLAKE, 1, {FLAKE})
+    assert g["green"] and g["passed"] == 1707 and g["new_failures"] == []
+    assert "new failures: none" in px.evidence_for_green(g)
+    assert not px.parse_gate(SUMMARY_FLAKE, 1, set())["green"]
+    two = SUMMARY_FLAKE.replace("1 failed", "2 failed").replace("1707", "1706") \
+        .replace("1 failed", "") .replace("=== short", "FAILED tests/new.py::t - x\n=== short", 1)
+    two = f"FAILED {FLAKE}\nFAILED tests/new.py::t - x\n2 failed, 1706 passed in 9s"
+    g = px.parse_gate(two, 1, {FLAKE})
+    assert not g["green"] and g["new_failures"] == ["tests/new.py::t"]
+    assert "tests/new.py::t" in px.evidence_for_green(g)
+
+
+def test_gate_fails_closed_on_unnamed_failures():
+    assert not px.parse_gate("5 passed, 1 error in 1s", 1, {FLAKE})["green"]  # collection error names nothing
+    assert not px.parse_gate("10 passed", 1, set())["green"]  # non-zero exit, nothing named
+    assert not px.parse_gate("", 0, set())["green"]
+
+
+def test_flaky_deselect_constant():
+    assert FLAKE in px.FLAKY_DESELECT

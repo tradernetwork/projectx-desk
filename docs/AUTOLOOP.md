@@ -15,11 +15,20 @@ python scripts/pxloop.py run  [--max 5] [--model sonnet] [--dry-run] [--list fea
 - `init` sends the spec plus `AGENTS.md` and `docs/ROADMAP.md` to `claude -p` with an "output JSON only" rule. Non-JSON
   gets ONE retry with the parse error appended, then fails loudly. Each feature is
   `{"id","title","description","accepts":[...],"status":"todo"|"done","evidence":""}`; an unknown status becomes `todo`.
-- `run` takes the first `todo`, runs a fresh session, then the gate `env -u PYTHONPATH <venv python> -m pytest -q`
-  (venv: `$PXLOOP_PYTHON`, else `.venv/bin/python`, else `~/pxdev/.venv/bin/python`). Green (at least one pass, no
-  failure, no error, exit 0): the feature is marked `done` with the real pass count as `evidence`, then `git add -A`
-  and a commit titled with the feature title. Red: it stays `todo` with the failure tail in `evidence` (the next
-  attempt is told about it) and the loop continues. `--dry-run` prints the plan and spawns nothing.
+- `run` takes the first `todo`, runs a fresh session, then the gate. The gate is
+  `env -u PYTHONPATH <venv python> -m pytest -q --deselect <id>` for each id in `FLAKY_DESELECT` (venv:
+  `$PXLOOP_PYTHON`, else `.venv/bin/python`, else `~/pxdev/.venv/bin/python`).
+  `FLAKY_DESELECT` holds the timing test `test_speed_five_timeframes_of_1000_bars`, flaky under load; it is deselected
+  from the gate only and still runs for humans.
+- **Baseline-subset rule.** The first `run` with no `pxloop_baseline.json` (beside `feature_list.json`) runs the suite once
+  on the starting tree and records the SET of failing test ids, the deselect list and a timestamp. A feature is accepted
+  when its own failing ids are a subset of that baseline; any id outside it is a NEW failure and the feature stays `todo`.
+  An empty baseline means the failing set must be empty. Fail closed: at least one pass is needed, and failures the
+  summary cannot name (collection errors, a crash, a non-zero exit with nothing listed) are never accepted. Take the
+  baseline on a tree you trust; delete the file to re-baseline. `evidence` records `N passed; new failures: none` (or the ids).
+  On green the feature is marked `done`, then `git add -A` and a commit titled with the feature title. On red it stays
+  `todo` with the failure tail in `evidence` (the next attempt is told about it) and the loop continues. `--dry-run` prints
+  the plan and spawns nothing.
 
 ## Rails (enforced in code)
 

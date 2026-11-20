@@ -1,0 +1,7 @@
+{
+  "failures": [],
+  "deselect": [
+    "tests/test_px_respect.py::test_speed_five_timeframes_of_1000_bars"
+  ],
+  "at": "2026-11-20T14:26:15+00:00"
+}

@@ -1,0 +1,88 @@
+[
+  {
+    "id": "coach-decide-gates",
+    "title": "Add decide() fail-closed gates and nudge validation",
+    "description": "Extend projectx_desk/coach.py so decide() returns None on a stale quote, a down feed, an unseeded read or a halt, and drops any nudge whose root, side or integer fields fail validation (roots ^[A-Z0-9]{1,5}$, LONG/SHORT, BUY/SELL). Pure, no I/O, no guard/client/limits/hub/mcp/app imports.",
+    "accepts": [
+      "decide() returns None when state marks the quote stale, even if a rule would otherwise fire",
+      "decide() returns None when the feed is down, the read is unseeded, or a halt is present",
+      "A nudge whose root fails ^[A-Z0-9]{1,5}$ or whose side is not LONG/SHORT or BUY/SELL is dropped, never emitted",
+      "NA or missing fields yield None, never a nudge on a guess",
+      "An AST test in tests/test_px_coach.py asserts coach.py imports no guard, client, limits, hub, mcp or app"
+    ],
+    "status": "done",
+    "evidence": "1721 passed; new failures: none"
+  },
+  {
+    "id": "coach-rule-inputs",
+    "title": "Make coach rules silent on unknown inputs",
+    "description": "Harden the per-kind rules in coach.py: NO_STOP needs an OPEN event proving duration and a readable order list; SIZE_CREEP is silent without an injected max_contracts; SCALE_IN needs a known negative open P&L; REENTRY_AFTER_LOSS matches the same root only; AGAINST_BIAS is silent on NA bias; OVERTRADE uses the injected soft count else the default 10.",
+    "accepts": [
+      "NO_STOP does not fire without an OPEN event or with an unreadable order list, and fires after NO_STOP_S (30) s with proof",
+      "SIZE_CREEP returns None when max_contracts is absent",
+      "SCALE_IN returns None when open P&L is NA or non-negative",
+      "REENTRY_AFTER_LOSS ignores a loss on a different root and fires within REENTRY_MIN (10) min on the same root",
+      "AGAINST_BIAS returns None when bias is NA",
+      "OVERTRADE uses the injected count when given, else 10"
+    ],
+    "status": "todo",
+    "evidence": ""
+  },
+  {
+    "id": "coach-cooldown-priority",
+    "title": "Enforce per-key cooldown and single-nudge priority order",
+    "description": "Make decide() apply per-kind cooldowns (COOLDOWN_S: NO_STOP 120, SIZE_CREEP 300, SCALE_IN 300, REENTRY_AFTER_LOSS 600, AGAINST_BIAS 600, OVERTRADE 1800) keyed by nudge key, return at most one nudge per call in the stated priority order, and stay deterministic. Another root's nudge is not suppressed by a cooldown on a different key.",
+    "accepts": [
+      "A repeat of the same key inside its cooldown returns None or the next eligible rule",
+      "A nudge for another root is not suppressed by a cooldown on a different key",
+      "When several rules fire, exactly one Nudge is returned, chosen in NO_STOP, SIZE_CREEP, SCALE_IN, REENTRY_AFTER_LOSS, AGAINST_BIAS, OVERTRADE order",
+      "Identical inputs and now_ms give identical output across calls",
+      "Nudge text is a fixed template with numbers only, containing no balance, account id, order tag or free text"
+    ],
+    "status": "todo",
+    "evidence": ""
+  },
+  {
+    "id": "coach-event-recorder",
+    "title": "Add a read-only coach event recorder",
+    "description": "New projectx_desk/coach_events.py deriving OPEN, ENTRY, ADD and LOSS events from fills and position snapshots, kept in memory with an append-only jsonl log at data/coach_events.jsonl (env path override). Fixed allowlisted fields only (validated root, LONG/SHORT, small ints, ts). Writes with print(..., file=f), never a bare .write(. Imports no guard, client, limits, hub, mcp or app.",
+    "accepts": [
+      "A flat-to-open transition emits OPEN and ENTRY for the validated root and side",
+      "A size increase on an open position emits ADD; a closing fill with negative realized P&L emits LOSS",
+      "Rows contain only allowlisted fields; a bad root or non-finite number drops the event",
+      "Events append to the jsonl log and an in-memory list; a re-fed identical fill id is deduped",
+      "An AST test pins no guard, client, limits, hub, mcp or app import and no bare .write( attribute use",
+      "Events and log use the existing trading-day helper from tradeday.py where a day is needed, with no second day definition"
+    ],
+    "status": "todo",
+    "evidence": ""
+  },
+  {
+    "id": "coach-nudge-log",
+    "title": "Add a nudge log with fixed fields and per-kind counts",
+    "description": "New projectx_desk/coach_log.py appending one jsonl row per emitted nudge to data/coach_nudges.jsonl (env path override) with fixed fields (ts, kind, key, root) and a pure counts(rows) summary giving per-kind counts with the sample size beside each. No rate or percentage under 30 samples. Writes via print(..., file=f). Imports no guard, client, limits, hub, mcp or app.",
+    "accepts": [
+      "log_nudge appends a row containing only ts, kind, key and root, with no nudge free text and no dollars",
+      "counts() returns per-kind counts with n beside each figure",
+      "counts() returns no rate or percentage when n < 30",
+      "A garbled or non-dict row is skipped, never counted as zero or crashing",
+      "An AST test pins no forbidden imports and no bare .write( use"
+    ],
+    "status": "todo",
+    "evidence": ""
+  },
+  {
+    "id": "coach-dock-ui",
+    "title": "Add coach dock JS with textContent-only rendering",
+    "description": "New projectx_desk/static/coach.js, pure and node-tested like declutter.js and watch.js: functions to format a nudge for display, dismiss it, and hide the dock under stream mode (body.streaming). All text set via textContent, no innerHTML, no POST, no trade wording, no storage of dollar values. Exposed on window.pxCoach and module.exports. Display only; not wired into the desk's order flow.",
+    "accepts": [
+      "A nudge object renders its text through textContent and the source contains no innerHTML",
+      "dismiss(key) hides that nudge and a later nudge with a different key still shows",
+      "The dock is hidden when body.streaming is set",
+      "The script contains no fetch to a POST route, no place/flatten/cancel/stage wording, and no localStorage dollar values",
+      "A node-driven test in tests/test_coach_ui.py runs the pure functions and skips cleanly if node is absent, matching tests/test_declutter.py"
+    ],
+    "status": "todo",
+    "evidence": ""
+  }
+]

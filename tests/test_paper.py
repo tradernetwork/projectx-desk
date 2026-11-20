@@ -189,3 +189,29 @@ def test_the_journal_script_prints_when_a_trade_opens(tmp_path, monkeypatch, cap
     assert mod.main(["--data", str(tmp_path)]) == 0
     assert "opened 1, closed 0" in capsys.readouterr().out
     assert (tmp_path / "paper_trades.jsonl").exists()
+
+
+def test_entry_loc_and_score_ride_from_the_bias_row_to_the_close_row():
+    t = P.from_bias(row(entry="PULLBACK", score=3.25), 0.25)
+    assert t["entry_loc"] == "PULLBACK" and t["score"] == 3.25
+    assert P.from_bias(row(), 0.25)["entry_loc"] is None            # a row without a location stays None, never guessed
+    j = [{"kind_row": "open", **t}]
+    c = P.close_due(j, lambda c: [bar(10, 5, 5010, 5002)], ms(10, 12))
+    assert c and c[0]["entry_loc"] == "PULLBACK" and c[0]["score"] == 3.25
+
+
+def _close(i, side, grade, r, flags=()):
+    return {"kind_row": "close", "id": f"x{i}", "source": "bias", "contract": CID, "side": side, "grade": grade, "flags": list(flags),
+            "result": "TARGET" if r > 0 else "STOP", "r": r, "r_opp": -r}
+
+
+def test_report_has_dissent_and_a_by_side_slices_with_min_n_withholding():
+    rows = [_close(i, "LONG", "A", 1.5 if i % 2 else -1.0, ["DISSENT"]) for i in range(30)]       # 30 A LONG, all DISSENT
+    rows += [_close(100 + i, "SHORT", "A", -1.0) for i in range(3)]                              # 3 A SHORT: under MIN_N
+    rows += [_close(200, "LONG", "B", 1.5, ["DISSENT"])]                                          # B: in DISSENT, not in the A lines
+    text = P.report(rows)
+    by = {ln.split(" n=")[0].strip(): ln for ln in text.splitlines() if " n=" in ln}
+    assert "n=31" in by["DISSENT flagged"] and "mean=" in by["DISSENT flagged"]
+    assert "n=30" in by["A LONG"] and "mean=" in by["A LONG"] and "no rate" not in by["A LONG"]
+    assert "n=3 " in by["A SHORT"] and "no rate" in by["A SHORT"] and "-3.00R" in by["A SHORT"]
+    assert "DISSENT flagged" not in P.report([_close(1, "LONG", "B", 1.5)])                       # an empty slice prints nothing

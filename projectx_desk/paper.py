@@ -84,7 +84,8 @@ def from_bias(row, tick, open_contracts=()):
     entry = float(px)
     return {"id": f"bias:{cid}:{int(ts)}", "source": "bias", "contract": cid, "side": side, "t": int(ts) + BAR_MS, "entry": entry,
             "stop": round(entry - sgn * d, 8), "target": round(entry + sgn * TARGET_R * d, 8), "stop_dist": d, "grade": row.get("grade"),
-            "score": row.get("score"), "flags": [f for f in (row.get("flags") or []) if isinstance(f, str)][:8], "s21": row.get("s21"),
+            "score": row.get("score"), "entry_loc": row.get("entry") if isinstance(row.get("entry"), str) else None,
+            "flags": [f for f in (row.get("flags") or []) if isinstance(f, str)][:8], "s21": row.get("s21"),
             "rule": row.get("rule"), "wait_entry": False}
 
 
@@ -234,7 +235,7 @@ def close_due(journal, bars_for, now_ms):
         res = resolve(t, bars, now_ms)
         if res is not None:
             rows.append({"kind_row": "close", "id": t["id"], "source": t["source"], "contract": t["contract"], "side": t["side"], "grade": t.get("grade"),
-                         "s21": t.get("s21"), "flags": t.get("flags") or [], "entry": t["entry"], "closed_at": int(now_ms), **res})
+                         "score": t.get("score"), "entry_loc": t.get("entry_loc"), "s21": t.get("s21"), "flags": t.get("flags") or [], "entry": t["entry"], "closed_at": int(now_ms), **res})
     return rows
 
 
@@ -253,7 +254,10 @@ def report(journal):
         return f"  {label:<16} n={s['n']:<4} (under {MIN_N}: no rate)  total={s['total_r'] if s['total_r'] is not None else 0:+.2f}R  missed={s['missed']}"
     for label, rows in [("ALL", closes)] + [(f"source {k}", [c for c in closes if c.get("source") == k]) for k in ("bias", "callout")] \
             + [(f"grade {g}", [c for c in closes if c.get("grade") == g]) for g in GOOD_GRADES] \
-            + [("EMA_TURN flagged", [c for c in closes if "EMA_TURN" in (c.get("flags") or [])]), ("EMA21 slope with", [c for c in closes if c.get("source") == "bias" and c.get("s21") in ("UP", "DOWN") and "EMA_TURN" not in (c.get("flags") or [])])]:
+            + [("EMA_TURN flagged", [c for c in closes if "EMA_TURN" in (c.get("flags") or [])]), ("EMA21 slope with", [c for c in closes if c.get("source") == "bias" and c.get("s21") in ("UP", "DOWN") and "EMA_TURN" not in (c.get("flags") or [])]),
+                ("DISSENT flagged", [c for c in closes if "DISSENT" in (c.get("flags") or [])]),
+                ("A LONG", [c for c in closes if c.get("grade") == "A" and c.get("side") == "LONG"]),
+                ("A SHORT", [c for c in closes if c.get("grade") == "A" and c.get("side") == "SHORT"])]:
         ln = line(label, rows)
         if ln:
             lines.append(ln)

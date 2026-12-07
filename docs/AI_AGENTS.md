@@ -113,6 +113,14 @@ million tokens (the larger of the prompt and completion price from OpenRouter's 
 every bypass is logged at WARNING. Today it is applied by `scripts/doctor.py --llm-test` only; it is NOT yet enforced when the
 model is chosen or asked (that needs `llm_chat.py`/`app.py`, outside this change).
 
+## Health check: `scripts/doctor.py`
+
+`.venv/bin/python scripts/doctor.py` is read-only (no file written, no ticket, no broker, no network) and prints one PASS / FAIL /
+MISSING / SKIP line per check: the MCP tool surface against the pinned `EXPECTED_TOOLS`, the bearer tokens through
+`weak_token_reason` (reason only, never the value), 0600 modes for `.env.projectx`, `data/llm_config.json` and `data/agent_token`
+(an absent file is MISSING, a loose mode is FAIL), and disk headroom (`--min-free-gb`, default 1). `--llm-test` adds one keyless
+`GET https://openrouter.ai/api/v1/models` to check the configured OpenRouter model exists and passes the cost ceiling. Exit 1 on any FAIL.
+
 ## Talking to the Ask box over AG-UI
 
 `POST /api/ag-ui` exposes the same Ask box as an [AG-UI](https://docs.ag-ui.com) event stream (`text/event-stream`, one

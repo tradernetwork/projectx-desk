@@ -3,8 +3,12 @@
 Ported from the TraderMatrix Desktop provider layer (tradernetwork/tradermatrix-desktop, Apache-2.0: llm/provider.rs, cli_registry.rs,
 url_guard.rs, llmProviders.ts) so the desk does not need a Claude subscription. Rules carried over:
 
-* Detection is a PATH walk over ABSOLUTE entries (executable regular file, exact name, no shell) and runs NOTHING. The one function that
-  executes a binary is `check_version`, called only on an explicit user click: 3 s timeout, environment cleared to PATH, empty temp cwd.
+* Detection is a PATH walk over ABSOLUTE entries (executable regular file, exact name, no shell) and runs NOTHING. Two functions
+  execute a binary. `check_version`, called only on an explicit user click: 3 s timeout, environment cleared to PATH, empty temp cwd.
+  `run_cli`, the process primitive behind `llm_cli_brain.py` (the guard pin lets only this module import `subprocess`): an argument
+  list with an ABSOLUTE binary, never a shell, a hard timeout, an output cap, an empty temp cwd, the caller's allowlisted environment,
+  the input on stdin from a private temp file (never on the command line). It decides nothing: which CLI, which flags and what the
+  output means live in `llm_cli_brain.py`.
 * A found CLI is usable only when it has a verified tool-less recipe (`claude`; `hermes` behind the experimental switch). Every other
   roster entry is detect-only: listed so the trader sees it was found, never run.
 * Login is detect-only. This module never reads, copies or stores a subscription token or a credential file.
@@ -19,9 +23,12 @@ import logging
 import os
 import re
 import subprocess
+import signal
 import tempfile
+import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from urllib.parse import urlsplit
 
 log = logging.getLogger("px.llm_providers")
@@ -148,6 +155,101 @@ def check_version(id_, path_var=None):
     line = next((ln.strip() for ln in r.stdout[:4096].decode("utf-8", "replace").splitlines() if ln.strip()), "")
     clean = "".join(ch for ch in line if ch.isprintable())[:80]
     return (clean, None) if clean else (None, "bad_reply")
+
+
+# ---- the one process primitive for a CLI used as the Ask box brain (llm_cli_brain.py decides everything else) -----------------
+
+CLI_MAX_OUT = 1_000_000          # bytes of stdout kept; more is `too_big`
+CLI_MAX_ERR = 16_384             # bytes of stderr kept, for the caller's fixed-pattern checks only (never shown, never logged)
+CLI_KILL_WAIT_S = 5.0
+CLI_STATUSES = ("ok", "spawn_failed", "timeout", "cancelled", "too_big")
+
+
+@dataclass(frozen=True)
+class CliRun:
+    """What happened to one child process. `status` is one of CLI_STATUSES; `returncode` is None unless the child exited by itself."""
+    status: str
+    returncode: object = None
+    stdout: bytes = field(default=b"", repr=False)
+    stderr: bytes = field(default=b"", repr=False)
+
+
+def _kill(proc):
+    """Stop the child and everything it started (its own session on POSIX), then reap it. Never raises."""
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        proc.wait(timeout=CLI_KILL_WAIT_S)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _tail(path, cap):
+    try:
+        with open(path, "rb") as f:
+            return f.read(cap)
+    except OSError:
+        return b""
+
+
+def run_cli(argv, stdin_text, timeout_s, env, cancel=None, max_out=CLI_MAX_OUT, poll_s=0.05):
+    """Run `argv` (a list, argv[0] an ABSOLUTE path; no shell, ever) with `stdin_text` on stdin and return a CliRun.
+
+    Hard `timeout_s`; `cancel` (a threading.Event) stops it within `poll_s`; stdout past `max_out` bytes stops it (`too_big`).
+    The child gets `env` and nothing else, an EMPTY temp directory as cwd, and its own session so a kill takes its children too.
+    stdin, stdout and stderr are private temp files (0700 directory, outside the child's cwd), removed on return. Anything this
+    function cannot classify is `spawn_failed`: it never reports `ok` for a process it did not see exit by itself."""
+    if not (isinstance(argv, (list, tuple)) and argv and all(isinstance(a, str) and "\x00" not in a for a in argv)
+            and os.path.isabs(argv[0]) and isinstance(stdin_text, str) and isinstance(env, dict)):
+        return CliRun("spawn_failed")
+    try:
+        limit = float(timeout_s)
+    except (TypeError, ValueError):
+        return CliRun("spawn_failed")
+    if not (0 < limit < 3600):
+        return CliRun("spawn_failed")
+    try:
+        with tempfile.TemporaryDirectory(prefix="px-brain-") as tmp:
+            cwd, fin, fout, ferr = (os.path.join(tmp, n) for n in ("cwd", "in", "out", "err"))
+            os.mkdir(cwd, 0o700)
+            Path(fin).write_text(stdin_text, encoding="utf-8")
+            with open(fin, "rb") as i, open(fout, "wb") as o, open(ferr, "wb") as e:
+                try:
+                    proc = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdin=i, stdout=o, stderr=e, shell=False,
+                                            start_new_session=(os.name == "posix"))
+                except (OSError, ValueError):
+                    return CliRun("spawn_failed")
+                deadline, status = time.monotonic() + limit, None
+                while status is None:
+                    try:
+                        proc.wait(timeout=poll_s)
+                        status = "ok"
+                    except subprocess.TimeoutExpired:
+                        if cancel is not None and cancel.is_set():
+                            status = "cancelled"
+                        elif time.monotonic() >= deadline:
+                            status = "timeout"
+                        else:
+                            try:
+                                if os.path.getsize(fout) > max_out:
+                                    status = "too_big"
+                            except OSError:
+                                status = "spawn_failed"
+                if status != "ok":
+                    _kill(proc)
+                    return CliRun(status)
+                _kill(proc)                       # the binary exited; anything it left running in its session goes too
+            out = _tail(fout, max_out + 1)
+            if len(out) > max_out:
+                return CliRun("too_big")
+            return CliRun("ok", proc.returncode, out, _tail(ferr, CLI_MAX_ERR))
+    except OSError:
+        return CliRun("spawn_failed")
 
 
 @dataclass(frozen=True)

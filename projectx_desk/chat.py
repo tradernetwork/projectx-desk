@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import ground, lint, llm_chat, llm_config, redact, reply_guard, secretcheck
+from . import ground, lint, llm_chat, llm_cli_brain, llm_config, redact, reply_guard, secretcheck
 from .net import is_loopback
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -124,15 +124,24 @@ def clean_images(images) -> list:
     return out
 
 
+# llm_cli_brain.Result.error_kind -> (ChatError code, HTTP status). Fixed words; the CLI's own output never leaves that module.
+CLI_ERRORS = {"missing_binary": ("cli_missing", 502), "timeout": ("timeout", 504), "nonzero_exit": ("cli_failed", 502),
+              "malformed_output": ("bad_reply", 502), "auth_failure": ("unauthorized", 502), "gate_denied": ("not_configured", 400),
+              "cancelled": ("cli_failed", 502), "busy": ("busy", 429), "bad_request": ("bad_request", 400)}
+
+
 class Chat:
-    def __init__(self, cfg, transport=None):
-        self.cfg, self.transport = cfg, transport
+    def __init__(self, cfg, transport=None, cli_runner=llm_cli_brain.lp.run_cli):
+        self.cfg, self.transport, self.cli_runner = cfg, transport, cli_runner
         self.lock = asyncio.Lock()
 
     @property
     def enabled(self) -> bool:
-        if llm_config.route() == "http":
+        route = llm_config.route()
+        if route == "http":
             return llm_config.resolve() is not None        # a configured HTTP provider needs no agent process
+        if route == "cli_brain":
+            return llm_cli_brain.available(llm_config.cli_provider(), gate=llm_config.gate())   # a PATH walk, runs nothing
         return self.cfg is not None
 
     async def ask(self, prompt, images=None) -> str:
@@ -143,7 +152,8 @@ class Chat:
         """{reply, lint, ungrounded}. The typed prompt is redacted before it is relayed and a prompt that is itself a key is refused
         (`key_like`, 400); the reply is redacted too. `lint` (prescriptive wording) and `ungrounded` (numbers not in `digest`, when the
         caller has the desk's digest text) are soft flags: they never block or rewrite a reply."""
-        http = llm_config.route() == "http"
+        route = llm_config.route()
+        http = route in ("http", "cli_brain")              # both are text only: no images, no agent process
         if self.cfg is None and not http:
             raise ChatError("chat off", 503)
         pics = clean_images(images)
@@ -162,6 +172,8 @@ class Chat:
         prompt = redact.redact_secrets(prompt)
         if self.lock.locked():
             raise ChatError("busy", 429)           # the agent runs one question at a time
+        if route == "cli_brain":
+            return await self._ask_cli(prompt.strip(), digest)
         if http:
             return await self._ask_http(prompt.strip(), digest)
         async with self.lock:
@@ -185,6 +197,27 @@ class Chat:
             reply = redact.redact_secrets(reply[:MAX_REPLY])
             return {"reply": reply, "lint": lint.lint_reply(reply),
                     "ungrounded": ground.ground_reply(reply, digest) if isinstance(digest, str) and digest else []}
+
+    async def _ask_cli(self, prompt, digest):
+        """A saved CLI provider (`claude_cli`, `hermes_cli`) through the one runner in `llm_cli_brain`: the same fixed rules and
+        digest as the HTTP path, text only, one turn, the same soft flags. Errors are the fixed words in CLI_ERRORS."""
+        provider = llm_config.cli_provider()
+        if provider is None:
+            raise ChatError("not_configured", 400)
+        if self.lock.locked():
+            raise ChatError("busy", 429)
+        async with self.lock:
+            r = await llm_cli_brain.ask(provider, llm_chat.build_system(digest if isinstance(digest, str) else ""),
+                                        [{"role": "user", "content": prompt}], gate=llm_config.gate(), runner=self.cli_runner)
+        if not r.ok:
+            code, status = CLI_ERRORS.get(r.error_kind, ("bad_reply", 502))
+            raise ChatError(code, status)
+        reply = redact.redact_secrets(r.text[:MAX_REPLY])
+        if reply_guard.only_markup(reply):
+            raise ChatError("bad_reply", 502)
+        return {"reply": reply, "lint": lint.lint_reply(reply), "guard": reply_guard.check(reply),
+                "ungrounded": ground.ground_reply(reply, digest) if isinstance(digest, str) and digest else [],
+                "usage": r.usage()}
 
     async def _ask_http(self, prompt, digest):
         """The text-only provider path (llm_chat): fixed desk rules plus the digest as the only context, no tools, one turn, same soft flags plus `guard` (reply_guard words). A reply that is only tool-call

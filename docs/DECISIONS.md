@@ -1059,3 +1059,29 @@ Docs: `docs/PUBLIC.md`. Tests: `tests/test_pub_link.py`, `tests/test_pub_app.py`
   check is against the average. The read-back runs after the watchdog is cancelled, so a broker that never lists the stop is caught by
   the resync, not by the watchdog.
 
+## Round 42: a CLI as the Ask box brain, and the cost ceiling enforced at selection (2026-12-07)
+
+**Why.** The provider layer had a `hermes_cli` card with no runner behind it, `claude_cli` routed to the separate `deskagent.py` relay,
+and `price_ok` existed but nothing called it when a model was chosen.
+
+- **One runner, two ids.** `llm_cli_brain.py` runs `claude_cli` and `hermes_cli` the same way: PATH walk, constant argv, input on stdin,
+  allowlisted environment, empty cwd, hard timeout, output cap, typed result, fail closed. A saved CLI provider now routes to it
+  (`llm_config.route()` = `cli_brain`); the relay answers only when nothing is saved. That is a behaviour change for a desk that had
+  saved `claude_cli` AND runs the relay: its Ask box becomes text only until the saved choice is cleared.
+- **Why the process primitive is in `llm_providers.py`.** `tests/test_px_guard_pin.py` allows `subprocess` in that module only, and the
+  pin is not to be widened. `asyncio.create_subprocess_exec` would have passed the pin unseen from a new module, which is exactly the kind
+  of side door the pin exists to prevent, so it was not used. `run_cli` decides nothing: recipes and parsing stay in `llm_cli_brain.py`.
+- **Turn bound.** Claude Code's help no longer lists `--max-turns`, so the bound is structural: no built-in tools (`--tools ""`), no MCP
+  server, no slash commands, plus `--max-budget-usd` and the timeout. Hermes takes `--max-turns 1`.
+- **Hermes is not tool-less.** Its `-t/--toolsets` flag selects toolsets but no documented value means none, so the recipe does not
+  claim it. The card stays experimental and gated, and the gate is checked again at run time.
+- **Prompt never on argv.** A command line is readable by other local processes (the reason OpenCode is detect-only). It also makes
+  "log the exact argv" safe.
+- **Ceiling at save AND at use.** Refusing only in `save` would leave a choice stored before this round, or a model whose price later
+  rose, in use. `resolve` re-checks from the same cache file (a file read). Unknown fails closed, including OpenAI, Venice and Anthropic,
+  for which no machine-readable price list exists here: they need a hand-entered price or the override. Nothing is guessed across providers.
+- **No fetch in the selection path.** The cache is refreshed by a command or a daemon thread the route starts and does not wait for.
+- **What this does not settle.** No real `claude` or `hermes` run was made (tests use fake binaries), so the JSON shape, the sign-in
+  failure wording matched by `AUTH_RE` and Hermes's `-Q` output are from the installed CLIs' help text and source, not from a live run.
+  `POST /api/llm/test` still answers `not_configured` for a CLI provider. The cache has no maximum age.
+

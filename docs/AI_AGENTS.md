@@ -107,11 +107,49 @@ Replies are redacted for secrets, and linted (wording that reads like advice) an
 that never block a reply. Env: `PX_LLM_CONFIG`, `PX_LLM_KEY` (headless override, hosted providers only), `PX_LLM_CALLBACK_PORT`,
 `PX_LLM_EXPERIMENTAL=1` (shows the Hermes CLI card).
 
-COST CEILING (OpenRouter): `llm_providers.price_ok(slug, price)` is a pure, fail-closed check that a model costs at most $1.50 per
-million tokens (the larger of the prompt and completion price from OpenRouter's public `GET /api/v1/models`, parsed by
+COST CEILING (hosted providers): `llm_providers.price_ok(slug, price)` is a pure, fail-closed check that a model costs at most $1.50
+per million tokens (the larger of the prompt and completion price from OpenRouter's public `GET /api/v1/models`, parsed by
 `openrouter_prices`). Unknown, missing, negative or unparsable prices fail. `PX_LLM_PRICE_CEILING_OVERRIDE=off` bypasses it and
-every bypass is logged at WARNING. Today it is applied by `scripts/doctor.py --llm-test` only; it is NOT yet enforced when the
-model is chosen or asked (that needs `llm_chat.py`/`app.py`, outside this change).
+every bypass is logged at WARNING. It is ENFORCED where a model is chosen and where it is used (`llm_prices.py`):
+
+- `llm_config.save` refuses a hosted model (OpenRouter, OpenAI, Venice, Anthropic) whose price is over the ceiling (`price_over`) or
+  not known (`price_unknown`); the message names `PX_LLM_PRICE_CEILING_OVERRIDE`. `llm_config.resolve` returns nothing for a stored
+  choice that no longer passes (the Ask box goes off and `GET /api/llm/config` says `price_blocked`), so a model that was saved
+  before the ceiling existed, or whose price rose, is not asked either.
+- Prices come from a cache file, `data/llm_prices.json` (`PX_LLM_PRICES`), read offline. Neither `save` nor any route handler makes
+  a request for it. Refresh it with `python -m projectx_desk.llm_prices` (one public GET, no key). The desk also starts that refresh
+  on a background thread, without waiting for it, when a save was refused for an unknown price and when an OpenRouter sign-in
+  starts (at most once a minute; `PX_LLM_PRICE_REFRESH=0` turns that off). First use on a new checkout: run the refresh once, or
+  save twice a few seconds apart.
+- Only OpenRouter has a price list the desk can read. An OpenAI, Venice or Anthropic model has a known price only if you write it
+  into the cache file yourself under that provider's id (`{"prices": {"openai": {"gpt-4.1-mini": "0.60"}}}`, USD per million
+  tokens; a refresh keeps it); otherwise it is unknown and refused unless the override is set. Nothing is guessed from OpenRouter's
+  list. Ollama, LM Studio, a custom endpoint, a self-hosted Hermes and the installed CLIs are not priced.
+
+### An installed CLI as the brain (`llm_cli_brain.py`)
+
+Saving `claude_cli` (or `hermes_cli`, only with `PX_LLM_EXPERIMENTAL=1`) in the picker makes the Ask box run that CLI itself, through
+one runner, instead of the `deskagent.py` relay: text only, the same fixed rules and stream-mode digest as an HTTP provider, no
+images, no browser, no session memory. With NOTHING saved the Ask box still uses the relay (`PX_CHAT_URL`) when it is configured, so
+press "Stop using it" on the CLI's card in the picker to get the page-reading agent back.
+
+- The binary is found by a PATH walk (absolute entries, exact name), never through a shell. The command is an argument list of
+  constants; the question and the digest go in on stdin, never on the command line, and the exact argv is logged
+  (`px.llm_cli_brain`), with no prompt content in it.
+- Claude runs as `claude -p --output-format json --system-prompt <fixed text> --tools "" --strict-mcp-config
+  --disable-slash-commands --no-session-persistence --max-budget-usd 0.50`: no built-in tool, no MCP server, one model turn.
+  Hermes runs as `hermes chat --query-file - -Q --max-turns 1 --ignore-rules`. Hermes has NO verified switch that turns its own
+  tools off, which is why it stays experimental: you are responsible for what that install can do.
+- The child gets an empty temp directory as cwd and an allowlisted environment (PATH, HOME, locale, XDG, `HERMES_HOME`,
+  `CLAUDE_CONFIG_DIR`): no `PX_*` variable and no provider key, so it uses its own signed-in login and never sees the desk's tokens.
+- 120 s hard timeout, 1 MB output cap, one question at a time, killed (with its children) on timeout or when the request is
+  cancelled. The result is typed: `ok`, `text`, `error_kind` (`missing_binary`, `timeout`, `nonzero_exit`, `malformed_output`,
+  `auth_failure`, `gate_denied`, `cancelled`, `busy`, `bad_request`). The Ask box shows `cli_missing`, `timeout`, `cli_failed`,
+  `bad_reply` or `unauthorized`; the CLI's own output is never shown or logged on a failure. Anything that is not positively a good
+  reply is an error.
+- `tests/test_brain_no_order_path.py` pins that no module of this layer can import its way to the guard, the client, the hubs, the
+  MCP server or the app, that none names an order action, and that no file outside the two guards builds an order payload. Its
+  docstring lists what a static check cannot see.
 
 ## Health check: `scripts/doctor.py`
 

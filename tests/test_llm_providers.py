@@ -222,3 +222,69 @@ def test_module_reaches_no_desk_internals_and_no_bare_write():
     assert not any(m.split(".")[0] in {"guard", "client", "hub", "mcp", "app", "projectx_desk"} for m in mods)
     assert not any(isinstance(n, ast.Attribute) and n.attr == "write" for n in ast.walk(tree))
     assert "—" not in src and "–" not in src
+
+
+# ---- OpenRouter cost ceiling (pure; no HTTP anywhere in these tests) ----
+
+import logging
+from decimal import Decimal
+
+
+@pytest.mark.parametrize("price", [Decimal("1.50"), "1.5", 1.5, Decimal("0"), 0, "0.18"])
+def test_price_at_or_under_the_ceiling_passes(price):
+    assert lp.price_ok("deepseek/deepseek-v4-flash", price, environ={}) is True
+
+
+@pytest.mark.parametrize("price", [Decimal("1.5000000001"), "1.51", 1.5000001, 2])
+def test_price_just_over_the_ceiling_fails(price):
+    assert lp.price_ok("deepseek/deepseek-v4-flash", price, environ={}) is False
+
+
+@pytest.mark.parametrize("price", [None, "", "abc", "NaN", "inf", float("nan"), float("inf"), -0.01, "-1", True, [], {}, object()])
+def test_unknown_or_bad_price_fails_closed(price):
+    assert lp.price_ok("deepseek/deepseek-v4-flash", price, environ={}) is False
+
+
+def test_bad_slug_or_ceiling_fails_closed():
+    assert lp.price_ok("bad slug!", "0.1", environ={}) is False
+    assert lp.price_ok(None, "0.1", environ={}) is False
+    assert lp.price_ok("m/x", "0.1", ceiling="nope", environ={}) is False
+    assert lp.price_ok("m/x", "0.1", ceiling=-1, environ={}) is False
+
+
+def test_custom_ceiling():
+    assert lp.price_ok("m/x", "3", ceiling=3, environ={}) and not lp.price_ok("m/x", "3.01", ceiling=3, environ={})
+
+
+def test_override_off_passes_and_logs(caplog):
+    with caplog.at_level(logging.WARNING, logger="px.llm_providers"):
+        assert lp.price_ok("m/x", None, environ={"PX_LLM_PRICE_CEILING_OVERRIDE": " OFF "}) is True
+        assert lp.price_ok("m/x", "99", environ={"PX_LLM_PRICE_CEILING_OVERRIDE": "off"}) is True
+    hits = [r for r in caplog.records if "BYPASSED" in r.getMessage()]
+    assert len(hits) == 2 and "m/x" in hits[0].getMessage()
+
+
+def test_other_override_values_do_not_bypass(caplog):
+    for v in ("", "0", "on", "false", "no"):
+        assert lp.price_ok("m/x", None, environ={"PX_LLM_PRICE_CEILING_OVERRIDE": v}) is False
+    assert not [r for r in caplog.records if "BYPASSED" in r.getMessage()]
+
+
+def test_openrouter_prices_parses_per_million_and_unknowns():
+    payload = {"data": [
+        {"id": "deepseek/deepseek-v4-flash", "pricing": {"prompt": "0.00000009", "completion": "0.00000018"}},
+        {"id": "big/model", "pricing": {"prompt": "0.000003", "completion": "0.000015"}},
+        {"id": "free/model:free", "pricing": {"prompt": "0", "completion": "0"}},
+        {"id": "no/pricing"},
+        {"id": "garbled/pricing", "pricing": {"prompt": "x", "completion": "0.1"}},
+        {"id": "bad slug!", "pricing": {"prompt": "0", "completion": "0"}},
+        "junk",
+    ]}
+    got = lp.openrouter_prices(payload)
+    assert got["deepseek/deepseek-v4-flash"] == Decimal("0.18")
+    assert got["big/model"] == Decimal("15") and got["free/model:free"] == 0
+    assert got["no/pricing"] is None and got["garbled/pricing"] is None and "bad slug!" not in got
+    assert lp.price_ok("deepseek/deepseek-v4-flash", got["deepseek/deepseek-v4-flash"], environ={})
+    assert not lp.price_ok("big/model", got["big/model"], environ={})
+    assert not lp.price_ok("no/pricing", got["no/pricing"], environ={})
+    assert lp.openrouter_prices(None) == {} and lp.openrouter_prices({"data": "x"}) == {}

@@ -107,6 +107,12 @@ Replies are redacted for secrets, and linted (wording that reads like advice) an
 that never block a reply. Env: `PX_LLM_CONFIG`, `PX_LLM_KEY` (headless override, hosted providers only), `PX_LLM_CALLBACK_PORT`,
 `PX_LLM_EXPERIMENTAL=1` (shows the Hermes CLI card).
 
+COST CEILING (OpenRouter): `llm_providers.price_ok(slug, price)` is a pure, fail-closed check that a model costs at most $1.50 per
+million tokens (the larger of the prompt and completion price from OpenRouter's public `GET /api/v1/models`, parsed by
+`openrouter_prices`). Unknown, missing, negative or unparsable prices fail. `PX_LLM_PRICE_CEILING_OVERRIDE=off` bypasses it and
+every bypass is logged at WARNING. Today it is applied by `scripts/doctor.py --llm-test` only; it is NOT yet enforced when the
+model is chosen or asked (that needs `llm_chat.py`/`app.py`, outside this change).
+
 ## Talking to the Ask box over AG-UI
 
 `POST /api/ag-ui` exposes the same Ask box as an [AG-UI](https://docs.ag-ui.com) event stream (`text/event-stream`, one

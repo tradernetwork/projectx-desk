@@ -15,12 +15,16 @@ url_guard.rs, llmProviders.ts) so the desk does not need a Claude subscription. 
 Nothing here talks to the guard, the client or the hubs; `tests/test_llm_providers.py` pins that.
 """
 import ipaddress
+import logging
 import os
 import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
+
+log = logging.getLogger("px.llm_providers")
 
 MAX_URL_LEN = 200
 VERSION_TIMEOUT_S = 3.0
@@ -339,6 +343,69 @@ def model_error(p, model):
     if not m and not p.default_model:
         return "Type the model name (as your provider lists it)."
     return None
+
+
+# ---- OpenRouter cost ceiling: pure, fails closed. The prices come from OpenRouter's public `GET /api/v1/models` (fetched by the
+# caller; this module makes no request). A price here is USD per MILLION tokens, the larger of the prompt and completion price. ----
+
+PRICE_CEILING_USD_PER_M = Decimal("1.50")
+PRICE_OVERRIDE_ENV = "PX_LLM_PRICE_CEILING_OVERRIDE"
+_PRICE_MAX_DIGITS = 40
+
+
+def _decimal(v):
+    """A finite Decimal from an int, float, Decimal or numeric string, else None. bool is not a number here."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, float):
+        v = repr(v)
+    if isinstance(v, str):
+        v = v.strip()
+        if not v or len(v) > _PRICE_MAX_DIGITS:
+            return None
+    if not isinstance(v, (int, str, Decimal)):
+        return None
+    try:
+        d = Decimal(v)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return d if d.is_finite() else None
+
+
+def price_ok(slug, live_price, ceiling=PRICE_CEILING_USD_PER_M, environ=None):
+    """True only when `slug` is a valid model name and `live_price` (USD per million tokens) is a known number with
+    0 <= price <= ceiling. Unknown, None, negative, non-finite or unparsable is False: the ceiling FAILS CLOSED.
+    `PX_LLM_PRICE_CEILING_OVERRIDE=off` bypasses it, and every bypass is logged at WARNING."""
+    env = os.environ if environ is None else environ
+    name = slug if isinstance(slug, str) and MODEL_OK.match(slug) else None
+    if str(env.get(PRICE_OVERRIDE_ENV, "") or "").strip().lower() == "off":
+        log.warning("llm price ceiling BYPASSED by %s=off for model %s", PRICE_OVERRIDE_ENV, name or "<invalid>")
+        return True
+    if name is None:
+        return False
+    price, cap = _decimal(live_price), _decimal(ceiling)
+    if price is None or cap is None or price < 0 or cap < 0:
+        return False
+    return price <= cap
+
+
+def openrouter_prices(payload):
+    """{slug: USD per million tokens or None} from a `GET /api/v1/models` reply. The price is max(prompt, completion) per token x 1e6;
+    a model whose pricing is missing or unreadable maps to None (unknown, which `price_ok` refuses). Untrusted JSON: only valid slugs."""
+    out = {}
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return out
+    for m in data[:5000]:
+        if not isinstance(m, dict):
+            continue
+        slug = m.get("id")
+        if not (isinstance(slug, str) and MODEL_OK.match(slug)):
+            continue
+        pr = m.get("pricing")
+        vals = [_decimal(pr.get(k)) for k in ("prompt", "completion")] if isinstance(pr, dict) else [None]
+        out[slug] = None if any(v is None for v in vals) else max(vals) * Decimal(1_000_000)
+    return out
 
 
 # ---- ordering and the payload the UI reads ------------------------------------------------------------------------------------

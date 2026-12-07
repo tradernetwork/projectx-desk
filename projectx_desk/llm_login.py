@@ -9,15 +9,24 @@ The browser gets a link and an opaque pending id to poll. It never sees the code
 `llm_config.save` exactly like a pasted key (sealed to the OpenRouter URL) and is never returned or logged. Only https openrouter.ai URLs
 are ever handed out to open. One pending login at a time.
 
+CALLBACK PORT: the listener binds a FIXED loopback port, `PX_LLM_CALLBACK_PORT` (default `DEFAULT_CALLBACK_PORT`, 8765, the port
+`docs/ROBINHOOD.md` uses for `PX_RH_CALLBACK_PORT`, so one tunnel serves both sign-ins), so an SSH tunnel can be set up ahead of time.
+`0` asks for an ephemeral port (the old behaviour); a blank, garbled or out-of-range value falls back to the default. A port already in
+use is `LoginError("port_busy")` with a message naming the variable, never a silent fallback to another port.
+
 HEADLESS BOXES: the callback lands on `localhost` of the machine whose browser the user signs in with. On a server with no browser
-(the venus desk) it cannot reach the user's browser, so the sign-in cannot finish there. Paste a key instead (`POST /api/llm/config`
-with `key`, or `PX_LLM_KEY`). Never talks to the guard, the client or the hubs.
+(the venus desk) forward the port from the laptop first: `ssh -N -L 8765:localhost:8765 <desk-host>`, then open the sign-in link in
+the laptop browser (`docs/AI_AGENTS.md`). Or paste a key (`POST /api/llm/config` with `key`, or `PX_LLM_KEY`). Never talks to the
+guard, the client or the hubs.
 """
 import asyncio
 import base64
+import errno
 import hashlib
 import hmac
 import json
+import logging
+import os
 import secrets
 import time
 from dataclasses import dataclass
@@ -28,7 +37,11 @@ import httpx
 from . import llm_config
 from . import llm_providers as lp
 
+log = logging.getLogger("px.llm_login")
+
 KEY_LABEL = "ProjectX Desk"
+DEFAULT_CALLBACK_PORT = 8765
+PORT_ENV = "PX_LLM_CALLBACK_PORT"
 LOGIN_EXPIRY_S = 600.0
 EXCHANGE_TIMEOUT_S = 20.0
 MAX_EXCHANGE = 16 * 1024
@@ -46,9 +59,19 @@ class LoginCfg:
 
 
 class LoginError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, message=""):
         super().__init__(code)
         self.code = code
+        self.message = message or code
+
+
+def resolve_callback_port(environ=None):
+    """The loopback port the sign-in listener binds. `PX_LLM_CALLBACK_PORT` (0 = ephemeral), else `DEFAULT_CALLBACK_PORT`."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get(PORT_ENV, "") or "").strip()
+    if raw.isdigit() and 0 <= int(raw) < 65536:
+        return int(raw)
+    return DEFAULT_CALLBACK_PORT
 
 
 def is_allowed_openrouter_url(url):
@@ -77,9 +100,10 @@ def _http(status, text):
 
 
 class OrLogin:
-    def __init__(self, cfg=None, config_path=None, environ=None, transport=None, opener=None):
+    def __init__(self, cfg=None, config_path=None, environ=None, transport=None, opener=None, callback_port=None):
         self.cfg = cfg or LoginCfg()
         self._config_path, self._environ, self._transport, self._opener = config_path, environ, transport, opener
+        self.callback_port = resolve_callback_port(environ) if callback_port is None else int(callback_port)
         self._cur = None            # dict: id, status, started, task, server
         self._starting = False
 
@@ -120,8 +144,13 @@ class OrLogin:
                         pass
 
             try:
-                server = await asyncio.start_server(handle, "127.0.0.1", 0)
-            except OSError:
+                server = await asyncio.start_server(handle, "127.0.0.1", self.callback_port)
+            except OSError as e:
+                if e.errno in (errno.EADDRINUSE, errno.EACCES) and self.callback_port:
+                    msg = (f"Sign-in callback port {self.callback_port} is already in use on this computer. Close whatever holds it "
+                           f"(another sign-in, an old SSH tunnel) or set {PORT_ENV} to a free port, then try again.")
+                    log.warning("openrouter sign-in: %s", msg)
+                    raise LoginError("port_busy", msg) from None
                 raise LoginError("unreachable") from None
             port = server.sockets[0].getsockname()[1]
             callback = f"http://{self.cfg.callback_host}:{port}/callback"

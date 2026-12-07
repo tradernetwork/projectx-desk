@@ -21,7 +21,8 @@ def mk(tmp_path, handler=None, expiry=30.0, opener=None):
         return httpx.Response(200, json={"key": MINTED})
 
     path = tmp_path / "llm.json"
-    lg = ll.OrLogin(ll.LoginCfg(exchange_url=EX, expiry_s=expiry), path, {}, httpx.MockTransport(handler or default), opener)
+    lg = ll.OrLogin(ll.LoginCfg(exchange_url=EX, expiry_s=expiry), path, {}, httpx.MockTransport(handler or default), opener,
+                    callback_port=0)
     return lg, path, seen
 
 
@@ -181,7 +182,88 @@ async def test_opener_failure_and_foreign_url_not_opened(tmp_path):
     assert s["url"]
     await lg.cancel()
     opened = []
-    lg2 = ll.OrLogin(ll.LoginCfg(auth_url="https://evil.example/auth", exchange_url=EX), tmp_path / "x.json", {}, None, opened.append)
+    lg2 = ll.OrLogin(ll.LoginCfg(auth_url="https://evil.example/auth", exchange_url=EX), tmp_path / "x.json", {}, None, opened.append,
+                      callback_port=0)
     await lg2.start()
     assert opened == []          # not an openrouter.ai URL: never handed to a browser
     await lg2.cancel()
+
+
+# ---- fixed callback port (headless SSH tunnel). Every test mocks asyncio.start_server: no real listener on a fixed port ----
+
+class _FakeSock:
+    def __init__(self, port):
+        self.port = port
+
+    def getsockname(self):
+        return ("127.0.0.1", self.port)
+
+
+class _FakeServer:
+    def __init__(self, port):
+        self.sockets = [_FakeSock(port)]
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def _fake_start_server(calls, busy=False):
+    async def fake(handler, host, port):
+        calls.append((host, port))
+        if busy:
+            raise OSError(98, "Address already in use")
+        return _FakeServer(port)
+    return fake
+
+
+def test_resolve_callback_port_default_override_and_garbage():
+    assert ll.resolve_callback_port({}) == ll.DEFAULT_CALLBACK_PORT == 8765
+    assert ll.resolve_callback_port({"PX_LLM_CALLBACK_PORT": "9123"}) == 9123
+    assert ll.resolve_callback_port({"PX_LLM_CALLBACK_PORT": " 0 "}) == 0
+    for bad in ("", "abc", "-1", "70000", "80.5"):
+        assert ll.resolve_callback_port({"PX_LLM_CALLBACK_PORT": bad}) == 8765
+
+
+async def test_bind_uses_the_default_fixed_port(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ll.asyncio, "start_server", _fake_start_server(calls))
+    lg = ll.OrLogin(ll.LoginCfg(exchange_url=EX, expiry_s=5), tmp_path / "llm.json", {})
+    r = await lg.start()
+    assert calls == [("127.0.0.1", 8765)]
+    _, _, port = parts(r["url"])
+    assert port == 8765
+    await lg.cancel()
+
+
+async def test_env_var_overrides_the_bind_port(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ll.asyncio, "start_server", _fake_start_server(calls))
+    lg = ll.OrLogin(ll.LoginCfg(exchange_url=EX, expiry_s=5), tmp_path / "llm.json", {"PX_LLM_CALLBACK_PORT": "9123"})
+    r = await lg.start()
+    assert calls == [("127.0.0.1", 9123)] and parts(r["url"])[2] == 9123
+    await lg.cancel()
+
+
+async def test_explicit_callback_port_is_passed_through(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ll.asyncio, "start_server", _fake_start_server(calls))
+    lg = ll.OrLogin(ll.LoginCfg(exchange_url=EX, expiry_s=5), tmp_path / "llm.json", {"PX_LLM_CALLBACK_PORT": "9123"},
+                    callback_port=9555)
+    await lg.start()
+    assert calls == [("127.0.0.1", 9555)]
+    await lg.cancel()
+
+
+async def test_busy_port_is_a_clear_port_busy_error(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ll.asyncio, "start_server", _fake_start_server(calls, busy=True))
+    lg = ll.OrLogin(ll.LoginCfg(exchange_url=EX, expiry_s=5), tmp_path / "llm.json", {})
+    try:
+        await lg.start()
+        raise AssertionError("expected LoginError")
+    except ll.LoginError as e:
+        assert e.code == "port_busy"
+        assert "8765" in e.message and "PX_LLM_CALLBACK_PORT" in e.message
+    assert calls == [("127.0.0.1", 8765)]          # one try on the configured port, never a silent fallback
+    assert lg._cur is None and not lg._starting     # nothing pending, a retry is allowed

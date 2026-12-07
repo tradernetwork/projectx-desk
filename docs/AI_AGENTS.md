@@ -90,10 +90,22 @@ OpenRouter, OpenAI, Venice, the Anthropic API, Ollama, LM Studio, any OpenAI-com
 Only the installed Claude (via `deskagent.py`) can see the live page; an HTTP provider is text only: it gets fixed desk rules plus
 the stream-mode `/ai/digest` and answers from that, with no tools and no images. The key goes in a password box once, is stored in
 `data/llm_config.json` (mode 0600), is sealed to that provider and address, and is never shown or returned again. OpenRouter also has
-a sign-in button; on a headless desk (venus) the callback cannot arrive, so paste a key, or tunnel with
-`ssh -L PORT:localhost:PORT host` as in [ROBINHOOD.md](ROBINHOOD.md). Replies are redacted for secrets, and linted (wording that
-reads like advice) and grounded (numbers not in the digest) as soft flags that never block a reply. Env: `PX_LLM_CONFIG`,
-`PX_LLM_KEY` (headless override, hosted providers only), `PX_LLM_EXPERIMENTAL=1` (shows the Hermes CLI card).
+a sign-in button. Its callback listener binds a FIXED loopback port, `PX_LLM_CALLBACK_PORT` (default `8765`, the same port
+[ROBINHOOD.md](ROBINHOOD.md) uses, so one tunnel serves both sign-ins; `0` = ephemeral, the old behaviour). If the port is taken the
+sign-in refuses with `port_busy` (the desk log names the port and the variable) instead of picking another port.
+
+On a headless desk (venus) the redirect lands on `localhost` of the computer whose BROWSER you sign in with, so forward that port
+from the laptop to the desk BEFORE pressing the button, and keep the tunnel open until the desk says signed in:
+
+```
+ssh -N -L 8765:localhost:8765 <desk-host>        # on the laptop; use your PX_LLM_CALLBACK_PORT if you changed it
+```
+
+Then open the sign-in link the desk shows in the LAPTOP browser. `ExitOnForwardFailure=yes` (`-o ExitOnForwardFailure=yes`) makes
+ssh quit instead of silently running without the forward when 8765 is already taken on the laptop. Or skip the sign-in and paste a key.
+Replies are redacted for secrets, and linted (wording that reads like advice) and grounded (numbers not in the digest) as soft flags
+that never block a reply. Env: `PX_LLM_CONFIG`, `PX_LLM_KEY` (headless override, hosted providers only), `PX_LLM_CALLBACK_PORT`,
+`PX_LLM_EXPERIMENTAL=1` (shows the Hermes CLI card).
 
 ## Talking to the Ask box over AG-UI
 

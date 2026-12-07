@@ -42,3 +42,15 @@ def _isolate_runtime_state(tmp_path, monkeypatch):
         monkeypatch.setenv(var, str(d / name))
     from projectx_desk import limits
     monkeypatch.setattr(limits, "HERE", d.parent / "px_root")
+    # The cost ceiling fails closed on an unknown price, and many tests pass their own `environ={}`: give every test an OFFLINE
+    # price cache at the default location (every hosted preset model at $0.10 per million) and never a background refresh.
+    # A test about the ceiling itself passes its own cache path or PX_LLM_PRICES.
+    import json
+    from projectx_desk import llm_prices, llm_providers
+    root = d / "llm_prices_root"          # inside px_runtime: tests that list tmp_path see nothing new
+    (root / "data").mkdir(parents=True)
+    seed = {p.id: {m: "0.10" for m in {*p.models, p.default_model} if m} for p in llm_providers.PRESETS if llm_prices.priced(p)}
+    (root / "data" / "llm_prices.json").write_text(json.dumps({"fetched": 0, "prices": seed}), encoding="utf-8")
+    monkeypatch.setattr(llm_prices, "ROOT", root)
+    monkeypatch.setenv("PX_LLM_PRICE_REFRESH", "0")
+    monkeypatch.setattr(llm_prices, "_bg", {"running": False, "last": None})

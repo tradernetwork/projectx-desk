@@ -11,6 +11,9 @@ Rules (ported from the TraderMatrix Desktop config layer, Apache-2.0, adapted to
 * An unreadable or garbled file is "unconfigured", never a guess.
 * `PX_LLM_KEY` (headless boxes) is read at use time, never persisted, and used ONLY for a hosted preset (fixed URL), so it can never be
   sent to a custom address.
+* COST CEILING: a hosted preset's model must have a KNOWN price at or under the ceiling (`llm_prices.check`, a local cache file
+  read, never a request). `save` refuses otherwise (`price_unknown`, `price_over`) and `resolve` returns None for a stored choice
+  that no longer passes, so a model over the ceiling is neither selected nor used. `PX_LLM_PRICE_CEILING_OVERRIDE=off` bypasses it.
 * Errors are fixed codes. Messages come from `llm_providers` (they never contain the key).
 
 This module never talks to the guard, the client or the hubs.
@@ -21,6 +24,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import llm_prices
 from . import llm_providers as lp
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -130,23 +134,35 @@ def view(path=None, environ=None):
     st = load(path, environ)
     if st is None:
         return {"configured": False, "provider": "", "base_url": "", "model": "", "lan_http": False,
-                "key_present": False, "key_from_env": False, "needs_key_again": False, "url_ok": False}
+                "key_present": False, "key_from_env": False, "needs_key_again": False, "url_ok": False, "price_blocked": ""}
     p = lp.preset(st.provider)
     url = _eff_url(p, st)
     stored_ok = _key_usable(p, st)
     env_ok = bool(_env_key(p, environ))
     return {"configured": True, "provider": p.id, "kind": p.kind, "base_url": url or "", "model": st.model or p.default_model,
+            "price_blocked": llm_prices.check(p, st.model, environ=environ),
             "lan_http": st.lan_http, "key_present": stored_ok or env_ok, "key_from_env": env_ok and not stored_ok,
             "needs_key_again": bool(st.key) and not stored_ok and p.takes_key, "url_ok": p.kind != lp.HTTP or bool(url)}
 
 
 def route(path=None, environ=None):
-    """'http' when a configured HTTP provider should answer the Ask box; 'cli' (use the existing deskagent relay) otherwise."""
+    """Who answers the Ask box. 'http': a configured HTTP provider (`llm_chat`). 'cli_brain': a SAVED CLI provider the gate allows
+    (`claude_cli`, `hermes_cli`), run by `llm_cli_brain`. 'cli': nothing saved (or a CLI id the gate refuses, which `load` reads as
+    nothing saved), so the separate desk-agent relay (`PX_CHAT_URL`) answers if it is configured."""
     st = load(path, environ)
     if st is None:
         return "cli"
     p = lp.preset(st.provider)
-    return "http" if p.kind == lp.HTTP else "cli"
+    return "http" if p.kind == lp.HTTP else "cli_brain"
+
+
+def cli_provider(path=None, environ=None):
+    """The saved CLI provider id when the route is 'cli_brain', else None."""
+    st = load(path, environ)
+    if st is None:
+        return None
+    p = lp.preset(st.provider)
+    return p.id if p.kind == lp.CLI else None
 
 
 def save(update, path=None, environ=None):
@@ -181,6 +197,9 @@ def save(update, path=None, environ=None):
         msg = lp.model_error(p, model)
         if msg:
             raise ConfigError("bad_model", msg)
+        code = llm_prices.check(p, model, environ=environ)
+        if code:
+            raise ConfigError(code, llm_prices.message(code))
         key, seal = "", ""
         new_key = update.get("key")
         if new_key is not None and new_key != "":
@@ -232,7 +251,8 @@ def clear(path=None, environ=None):
 
 
 def resolve(path=None, environ=None):
-    """Internal, for `llm_chat` only. A `Resolved` for an HTTP provider (key possibly empty), or None when unconfigured or CLI."""
+    """Internal, for `llm_chat` only. A `Resolved` for an HTTP provider (key possibly empty), or None when unconfigured, CLI, or a
+    hosted model whose price is unknown or over the ceiling (`view()` says which in `price_blocked`)."""
     st = load(path, environ)
     if st is None:
         return None
@@ -241,6 +261,8 @@ def resolve(path=None, environ=None):
         return None
     url = _eff_url(p, st)
     if not url:
+        return None
+    if llm_prices.check(p, st.model, environ=environ):
         return None
     key = st.key if _key_usable(p, st) else _env_key(p, environ)
     return Resolved(p, url, st.model or p.default_model, key)

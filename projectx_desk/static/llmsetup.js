@@ -116,6 +116,8 @@
     bad_url: 'That address is not allowed. Use https, or http only to this computer.',
     bad_model: 'Model names use letters, digits and . _ / : @ + - only.', bad_key: 'That key does not look right for this provider.',
     no_key_needed: 'That provider does not take a key.', bad_request: 'The desk could not read that request.',
+    price_unknown: 'The desk does not know that model\'s price yet, so it cannot check it against the $1.50 per million token ceiling. It is fetching the price list now: save again in a few seconds. To allow a model with no known price, set PX_LLM_PRICE_CEILING_OVERRIDE=off.',
+    price_over: 'That model costs more than the desk\'s ceiling of $1.50 per million tokens. Pick a cheaper model, or set PX_LLM_PRICE_CEILING_OVERRIDE=off to allow it.',
   };
   function safeCode(c){ return /^[a-z_]{1,30}$/.test(String(c)) ? String(c) : 'error'; }
   function testWords(code){ return TEST_WORDS[code] || ('The test failed (' + safeCode(code) + ').'); }
@@ -313,6 +315,17 @@
       test.disabled = false;
     };
     row.append(save, test);
+    if(v && card.kind === 'cli'){
+      // a saved CLI has no key to remove: this is the way back to "nothing saved" (the desk agent relay, when it is running)
+      const off = el('button', 'ghost', 'Stop using it'); off.type = 'button';
+      off.onclick = async () => {
+        off.disabled = true;
+        try{ const r = await post('/api/llm/clear', {}); if(r.ok){ S.view = r.data; await load(); S.sel = card.id; render(); } else say('Could not remove it.', true); }
+        catch(_){ say('Could not reach the desk.', true); }
+        off.disabled = false;
+      };
+      row.append(off);
+    }
     box.append(row);
 
     if(card.id === 'openrouter') box.append(loginBlock(say));

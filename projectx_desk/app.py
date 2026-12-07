@@ -44,6 +44,7 @@ from projectx_desk import chat as px_chat
 from projectx_desk import llm_chat as px_llm_chat
 from projectx_desk import llm_config as px_llm_cfg
 from projectx_desk import llm_login as px_llm_login
+from projectx_desk import llm_prices as px_llm_prices
 from projectx_desk import llm_providers as px_llm
 from projectx_desk import journal as px_journal
 from projectx_desk import tradewatch as px_tradewatch
@@ -930,7 +931,7 @@ def create_app(client=None, market_hub=None, user_hub=None, allowed_hosts=None, 
         if isinstance(b.get("prompt"), str) and re.search(r"\btrail", b["prompt"], re.I) and getattr(request.app.state, "guard", None):
             request.app.state.guard.open_trail_window()           # the trader typed a trail request: the agent may arm one for the next 2 minutes
         digest = None
-        if px_llm_cfg.route() == "http":
+        if px_llm_cfg.route() in ("http", "cli_brain"):
             # the digest goes to a third-party provider here, so build it in stream mode (the same trimmed view the stream-safe page shows)
             try:
                 digest = px_digest.format_digest(await _ai(request, None, "long", px_digest.DEFAULT_RISK_PCT, 1.5, 1))
@@ -955,7 +956,7 @@ def create_app(client=None, market_hub=None, user_hub=None, allowed_hosts=None, 
         except px_agui.AguiError as e:
             raise HTTPException(e.status, e.code)
         digest = None
-        if px_llm_cfg.route() == "http":
+        if px_llm_cfg.route() in ("http", "cli_brain"):
             try:
                 digest = px_digest.format_digest(await _ai(request, None, "long", px_digest.DEFAULT_RISK_PCT, 1.5, 1))
             except Exception:
@@ -991,6 +992,8 @@ def create_app(client=None, market_hub=None, user_hub=None, allowed_hosts=None, 
         try:
             return px_llm_cfg.save(b)
         except px_llm_cfg.ConfigError as e:
+            if e.code == "price_unknown":
+                px_llm_prices.refresh_in_background()      # a daemon thread: this handler never waits on the network
             raise HTTPException(400, e.code)
 
     @app.post("/api/llm/clear")
@@ -1010,6 +1013,7 @@ def create_app(client=None, market_hub=None, user_hub=None, allowed_hosts=None, 
     @app.post("/api/llm/login/start")
     async def llm_login_start(request: Request):
         await body(request)
+        px_llm_prices.refresh_in_background()              # the minted key is saved under the ceiling: have the prices by then
         try:
             return await llm_login_of(request.app).start()
         except px_llm_login.LoginError as e:

@@ -115,9 +115,10 @@ def test_local_must_stay_loopback(path):
     assert lc.resolve(path, {}).base_url == "http://127.0.0.1:11434/v1"
 
 
-def test_cli_routes_to_relay_and_gate(path):
+def test_cli_routes_to_the_brain_runner_and_gate(path):
+    assert lc.route(path, {}) == "cli" and lc.cli_provider(path, {}) is None        # nothing saved: the desk-agent relay
     lc.save({"provider": "claude_cli"}, path, {})
-    assert lc.route(path, {}) == "cli" and lc.resolve(path, {}) is None
+    assert lc.route(path, {}) == "cli_brain" and lc.cli_provider(path, {}) == "claude_cli" and lc.resolve(path, {}) is None
     lc.save({"provider": "hermes_cli"}, path, {"PX_LLM_EXPERIMENTAL": "1"})
     assert lc.load(path, {"PX_LLM_EXPERIMENTAL": "1"}).provider == "hermes_cli"
     assert lc.load(path, {}) is None            # gate off: unconfigured, never a guess
